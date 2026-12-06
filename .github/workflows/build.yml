@@ -1,0 +1,93 @@
+# Builds TwinDesk Professional (free, GPL) with the Windows 10 virtual camera patch, on GitHub's
+# free Windows runners. Run it from the Actions tab (Run workflow); the installer comes out as an artifact.
+name: Build TwinDesk Pro (Windows 10 camera)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+
+      - name: This repo (the patch)
+        uses: actions/checkout@v4
+        with:
+          path: mine
+
+      - name: TwinDesk
+        uses: actions/checkout@v4
+        with:
+          repository: InukaAsith/TwinDesk
+          path: TwinDesk
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Apply the Windows 10 camera patch
+        shell: pwsh
+        working-directory: TwinDesk
+        run: git apply --ignore-whitespace --whitespace=nowarn ../mine/twindesk-win10-camera.patch
+
+      - name: DirectShow base classes (x64 and x86)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/microsoft/Windows-classic-samples.git wcs
+          git -C wcs sparse-checkout set Samples/Win7Samples/multimedia/directshow/baseclasses
+          $bc = (Resolve-Path 'wcs/Samples/Win7Samples/multimedia/directshow/baseclasses').Path
+          $dest = (Resolve-Path 'TwinDesk/windows-helper/vcam/baseclasses').Path
+          Copy-Item "$bc\*.h" $dest -Force
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          $proj = (Get-ChildItem $bc -Filter '*.vcxproj' | Select-Object -First 1).FullName
+          foreach ($pf in @(@('x64','x64'), @('Win32','x86'))) {
+            try {
+              Get-ChildItem $bc -Recurse -Filter 'strmbase.lib' -ErrorAction SilentlyContinue | Remove-Item -Force
+              & $msbuild $proj /m /nologo /v:m /p:Configuration=Release /p:Platform=$($pf[0]) /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 /p:RuntimeLibrary=MultiThreaded
+              if ($LASTEXITCODE -ne 0) { throw "msbuild exit $LASTEXITCODE" }
+              $lib = Get-ChildItem $bc -Recurse -Filter 'strmbase.lib' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+              Copy-Item $lib.FullName "$dest\strmbase-$($pf[1]).lib" -Force
+              Write-Host "strmbase-$($pf[1]).lib ready"
+            } catch { Write-Warning "baseclasses $($pf[1]) failed: $_" }
+          }
+
+      - name: Install
+        working-directory: TwinDesk/windows
+        run: npm install
+
+      - name: Native helpers (Professional edition)
+        working-directory: TwinDesk/windows
+        env:
+          TWINDESK_EDITION: full-kvm
+        run: |
+          npm run build:helper
+          Get-ChildItem ..\windows-helper\bin\twindesk-*.dll, ..\windows-helper\bin\twindesk-vcam.exe -ErrorAction SilentlyContinue | Select-Object Name, Length
+
+      - name: Professional installer
+        working-directory: TwinDesk/windows
+        env:
+          TWINDESK_EDITION: full-kvm
+        run: npm run dist
+
+      - name: Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: TwinDesk-Pro-Win10-camera
+          path: TwinDesk/windows/dist/*.exe
+          if-no-files-found: error
+
+      - name: Logs if something failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            TwinDesk/windows-helper/bin/**
+            TwinDesk/windows/dist/builder-debug.yml
+          if-no-files-found: ignore

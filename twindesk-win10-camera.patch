@@ -1,0 +1,706 @@
+diff --git a/windows/installer/build.js b/windows/installer/build.js
+index 4fa0351..6d73016 100644
+--- a/windows/installer/build.js
++++ b/windows/installer/build.js
+@@ -135,8 +135,9 @@ async function main() {
+     }
+   }
+   // Camera › Virtual camera (vcam.js): its media source for each Windows architecture and the .exe
+-  // that adds and feeds it (built when Visual Studio's C++ tools are there).
+-  for (const f of ['twindesk-vcam.exe', 'twindesk-vcam-x64.dll', 'twindesk-vcam-arm64.dll']) {
++  // that adds and feeds it (built when Visual Studio's C++ tools are there), and Windows 10's DirectShow
++  // camera for 64-bit and 32-bit apps (when the DirectShow base classes are there too).
++  for (const f of ['twindesk-vcam.exe', 'twindesk-vcam-x64.dll', 'twindesk-vcam-arm64.dll', 'twindesk-dshow-x64.dll', 'twindesk-dshow-x86.dll'] // dshow: Windows 10's camera) {
+     const from = path.join(ROOT, 'windows-helper', 'bin', f);
+     if (fs.existsSync(from)) copy(from, path.join(STAGE, 'windows-helper', 'bin', f));
+     else console.log('note: no windows-helper/bin/' + f + ' — no virtual camera there (build the helper with Visual Studio’s C++ tools)');
+diff --git a/windows/installer/installer.nsh b/windows/installer/installer.nsh
+index 729f041..8489327 100644
+--- a/windows/installer/installer.nsh
++++ b/windows/installer/installer.nsh
+@@ -81,6 +81,9 @@
+   ${ifNot} ${isUpdated}
+     nsExec::Exec '"$INSTDIR\resources\app\windows-helper\bin\twindesk-vcam.exe" remove'
+     nsExec::Exec 'cmd /c for %f in ("%ProgramData%\TwinDesk\vcam\twindesk-vcam-*.dll") do "%SystemRoot%\System32\regsvr32.exe" /u /s "%f"'
++    ; Windows 10's DirectShow camera: the 64-bit and the 32-bit filter, each by its own regsvr32
++    nsExec::Exec 'cmd /c for %f in ("%ProgramData%\TwinDesk\vcam\twindesk-dshow-x64-*.dll") do "%SystemRoot%\System32\regsvr32.exe" /u /s "%f"'
++    nsExec::Exec 'cmd /c for %f in ("%ProgramData%\TwinDesk\vcam\twindesk-dshow-x86-*.dll") do "%SystemRoot%\SysWOW64\regsvr32.exe" /u /s "%f"'
+     ; $APPDATA for all users: ProgramData
+     SetShellVarContext all
+     RMDir /r "$APPDATA\TwinDesk\vcam"
+diff --git b/windows/scripts/vcam-dshow-install.ps1 b/windows/scripts/vcam-dshow-install.ps1
+new file mode 100644
+index 0000000..a86eb1d
+--- /dev/null
++++ b/windows/scripts/vcam-dshow-install.ps1
+@@ -0,0 +1,52 @@
++# TwinDesk - Copyright (C) 2026 inukaasith. GPL-3.0, see LICENSE.
++# Run elevated (vcam.js, Windows 10): the virtual camera's DirectShow filter (twindesk-dshow-<arch>.dll,
++# windows-helper/vcam/dshow.cpp) copied to ProgramData\TwinDesk\vcam under a name of its own build
++# (a DLL an app has loaded can't be overwritten) and registered for the whole PC with regsvr32: the
++# 64-bit one with System32's, the 32-bit one (for 32-bit apps) with SysWOW64's. -Remove takes both
++# registrations away again. Earlier copies go once nothing has them loaded.
++param(
++  [Parameter(Mandatory = $true)][string]$Log,
++  [string]$Dll64,
++  [string]$Name64,
++  [string]$Dll86,
++  [string]$Name86,
++  [switch]$Remove
++)
++$ErrorActionPreference = 'Stop'
++function Register($regsvr, $from, $name, $unregister) {
++  $to = Join-Path $dir $name
++  if (-not $unregister) { Copy-Item -LiteralPath $from -Destination $to -Force }
++  $a = if ($unregister) { @('/u', '/s', ('"' + $to + '"')) } else { @('/s', ('"' + $to + '"')) }
++  $p = Start-Process -FilePath $regsvr -ArgumentList $a -Wait -PassThru -WindowStyle Hidden
++  if ($p.ExitCode -ne 0) { throw ('regsvr32 failed (' + $p.ExitCode + ')') }
++}
++try {
++  $dir = Join-Path $env:ProgramData 'TwinDesk\vcam'
++  $r64 = Join-Path $env:SystemRoot 'System32\regsvr32.exe'
++  $r86 = Join-Path $env:SystemRoot 'SysWOW64\regsvr32.exe'
++  if ($Remove) {
++    # Every copy that's there, whatever build: unregistering reads the file.
++    Get-ChildItem -LiteralPath $dir -Filter 'twindesk-dshow-x64-*.dll' -ErrorAction SilentlyContinue | ForEach-Object {
++      try { Register $r64 $_.FullName $_.Name $true } catch { }
++      try { Remove-Item -LiteralPath $_.FullName -Force } catch { }
++    }
++    Get-ChildItem -LiteralPath $dir -Filter 'twindesk-dshow-x86-*.dll' -ErrorAction SilentlyContinue | ForEach-Object {
++      if (Test-Path $r86) { try { Register $r86 $_.FullName $_.Name $true } catch { } }
++      try { Remove-Item -LiteralPath $_.FullName -Force } catch { }
++    }
++  } else {
++    if ($Name64 -notmatch '^twindesk-dshow-x64-[0-9a-f]{12}\.dll$') { throw 'bad name' }
++    if ($Name86 -and $Name86 -notmatch '^twindesk-dshow-x86-[0-9a-f]{12}\.dll$') { throw 'bad name' }
++    New-Item -ItemType Directory -Force -Path $dir | Out-Null
++    # Only administrators may change it; every app that loads the camera may read it.
++    & icacls.exe $dir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' '*S-1-5-19:(OI)(CI)RX' '*S-1-15-2-1:(OI)(CI)RX' '*S-1-15-2-2:(OI)(CI)RX' | Out-Null
++    Register $r64 $Dll64 $Name64 $false
++    if ($Dll86 -and $Name86 -and (Test-Path $r86)) { Register $r86 $Dll86 $Name86 $false }
++    Get-ChildItem -LiteralPath $dir -Filter 'twindesk-dshow-*.dll' | Where-Object { $_.Name -ne $Name64 -and $_.Name -ne $Name86 } | ForEach-Object {
++      try { Remove-Item -LiteralPath $_.FullName -Force } catch { }
++    }
++  }
++  Set-Content -LiteralPath $Log -Value 'ok' -Encoding UTF8
++} catch {
++  Set-Content -LiteralPath $Log -Value ('error: ' + $_.Exception.Message) -Encoding UTF8
++}
+diff --git a/windows/vcam.js b/windows/vcam.js
+index c4db9c1..bc43a5f 100644
+--- a/windows/vcam.js
++++ b/windows/vcam.js
+@@ -1,9 +1,12 @@
+ // TwinDesk — Copyright (C) 2026 inukaasith. GPL-3.0, see LICENSE.
+-// The virtual camera on Windows 11 (shared/vcam.js's driver): "TwinDesk Camera", a camera every
+-// app can pick (Windows' MFCreateVirtualCamera). Its media source, windows-helper/bin/
++// The virtual camera (shared/vcam.js's driver): "TwinDesk Camera", a camera apps can pick.
++// Windows 11: Windows' MFCreateVirtualCamera. Its media source, windows-helper/bin/
+ // twindesk-vcam-<arch>.dll, is registered once for the whole PC (one UAC prompt,
+-// scripts/vcam-install.ps1); twindesk-vcam.exe then adds the camera for this user, and feeds it the
+-// frames TwinDesk sends (NV12, 1280×720) through shared memory. Windows 10 has no virtual cameras.
++// scripts/vcam-install.ps1); twindesk-vcam.exe then adds the camera for this user.
++// Windows 10 has no such API: a DirectShow source filter instead (windows-helper/vcam/dshow.cpp,
++// bin/twindesk-dshow-x64.dll, and -x86.dll for 32-bit apps), registered for the whole PC with one
++// UAC prompt (scripts/vcam-dshow-install.ps1). Desktop apps see it; UWP apps (Camera) don't.
++// Either way twindesk-vcam.exe feeds it the frames TwinDesk sends (NV12, 1280×720) through shared memory.
+ const { app } = require('electron');
+ const { execFile, spawn } = require('child_process');
+ const crypto = require('crypto');
+@@ -20,6 +23,12 @@ const DLL = path.join(BIN, `twindesk-vcam-${ARCH}.dll`);
+ const CLSID = '{36D4122A-6D38-4C6A-B622-E9DD756F6C5D}';
+ const REG = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
+ const DIR = path.join(process.env.ProgramData || 'C:\\ProgramData', 'TwinDesk', 'vcam');
++// Windows 11 is 10.0.22000 and later; before that, the DirectShow filter.
++const WIN11 = Number((os.release().split('.')[2]) || 0) >= 22000;
++const DS_CLSID = '{B7C1D4A2-6E0F-4D83-9A55-2F1E7C3B8D61}';
++const VIDEO_INPUT_CATEGORY = '{860BB310-5D01-11D0-BD3B-00A0C911CE86}'; // "Video Capture Sources"
++const DS64 = path.join(BIN, 'twindesk-dshow-x64.dll');
++const DS86 = path.join(BIN, 'twindesk-dshow-x86.dll');
+ 
+ function run(file, args, timeout = 20000) {
+   return new Promise((resolve) => {
+@@ -49,11 +58,60 @@ async function registered() {
+   return !!m && m[1].trim().toLowerCase() === want.toLowerCase() && fs.existsSync(want);
+ }
+ 
++function dshowName(file, arch) {
++  const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex').slice(0, 12);
++  return `twindesk-dshow-${arch}-${hash}.dll`;
++}
++
++// Windows 10: is this build's DirectShow filter the registered one, and listed as a camera?
++async function dshowRegistered() {
++  const [cls, cat] = await Promise.all([
++    run(REG, ['query', `HKLM\\Software\\Classes\\CLSID\\${DS_CLSID}\\InprocServer32`, '/ve']),
++    run(REG, ['query', `HKLM\\Software\\Classes\\CLSID\\${VIDEO_INPUT_CATEGORY}\\Instance\\${DS_CLSID}`]),
++  ]);
++  const m = /REG_SZ\s+(.+)/.exec(cls.out);
++  const want = path.join(DIR, dshowName(DS64, 'x64'));
++  return !cat.err && !!m && m[1].trim().toLowerCase() === want.toLowerCase() && fs.existsSync(want);
++}
++
++async function dshowInstall() {
++  if (await dshowRegistered()) return;
++  const log = path.join(app.getPath('userData'), 'vcam-result.txt');
++  try { fs.unlinkSync(log); } catch {}
++  const args = { Log: log, Dll64: DS64, Name64: dshowName(DS64, 'x64') };
++  if (fs.existsSync(DS86)) Object.assign(args, { Dll86: DS86, Name86: dshowName(DS86, 'x86') });
++  try {
++    await scriptElevated('vcam-dshow-install', args, 120000);
++  } catch (e) {
++    throw new Error(/cancel/i.test(e.message) ? 'The administrator prompt was declined' : e.message);
++  }
++  const r = require('./fetchfile').readResult(log, 'error: the setup didn’t finish');
++  try { fs.unlinkSync(log); } catch {}
++  if (r !== 'ok') throw new Error(r.replace(/^error: /, ''));
++}
++
++async function dshowRemove() {
++  const log = path.join(app.getPath('userData'), 'vcam-result.txt');
++  try { fs.unlinkSync(log); } catch {}
++  try {
++    await scriptElevated('vcam-dshow-install', { Log: log, Remove: true }, 120000);
++  } catch (e) {
++    throw new Error(/cancel/i.test(e.message) ? 'The administrator prompt was declined' : e.message);
++  }
++  const r = require('./fetchfile').readResult(log, 'error: the setup didn’t finish');
++  try { fs.unlinkSync(log); } catch {}
++  if (r !== 'ok') throw new Error(r.replace(/^error: /, ''));
++}
++
+ const driver = {
+   name: 'TwinDesk Camera',
+ 
+   async check() {
+-    if (Number((os.release().split('.')[2]) || 0) < 22000) return { supported: false, message: 'Needs Windows 11: Windows 10 has no virtual cameras' };
++    if (!WIN11) {
++      // Windows 10: the DirectShow filter; the .exe is only the frames' way in.
++      if (!fs.existsSync(EXE) || !fs.existsSync(DS64)) return { supported: false, message: 'Not in this build of TwinDesk' };
++      return { supported: true, installed: await dshowRegistered() };
++    }
+     if (!fs.existsSync(EXE) || !fs.existsSync(DLL)) return { supported: false, message: 'Not in this build of TwinDesk' };
+     const [reg, st] = await Promise.all([registered(), exe('status')]);
+     return { supported: true, installed: reg && st.camera === true };
+@@ -61,6 +119,7 @@ const driver = {
+ 
+   // One UAC prompt when this build's DLL isn't the registered one; adding the camera needs none.
+   async install() {
++    if (!WIN11) return dshowInstall();
+     if (!(await registered())) {
+       const log = path.join(app.getPath('userData'), 'vcam-result.txt');
+       try { fs.unlinkSync(log); } catch {}
+@@ -81,6 +140,7 @@ const driver = {
+   },
+ 
+   async remove() {
++    if (!WIN11) return dshowRemove();
+     const r = await exe('remove');
+     if (!r.ok) throw new Error(r.error || 'unknown');
+   },
+diff --git b/windows-helper/vcam/baseclasses/README.txt b/windows-helper/vcam/baseclasses/README.txt
+new file mode 100644
+index 0000000..f698d27
+--- /dev/null
++++ b/windows-helper/vcam/baseclasses/README.txt
+@@ -0,0 +1,12 @@
++The DirectShow base classes (windows-helper/vcam/dshow.cpp needs them; Windows 10's virtual camera).
++They are no longer part of the Windows SDK. Microsoft publishes them under the MIT license:
++  https://github.com/microsoft/Windows-classic-samples
++  -> Samples/Win7Samples/multimedia/directshow/baseclasses
++
++1. Copy that folder's *.h files here (streams.h must end up at baseclasses\streams.h).
++2. Build baseclasses.vcxproj once per architecture with  Release, /MT (Runtime Library: Multi-threaded),
++   and copy the result here as strmbase-x64.lib and strmbase-x86.lib.
++   (An x86 DLL is for 32-bit apps on Windows 10; without strmbase-x86.lib only the x64 DLL is built.)
++
++Without streams.h and strmbase-x64.lib, build.cmd skips the DirectShow camera and says so; the Windows 11 virtual camera is
++built as before. Don't commit the .lib files; keep Microsoft's license header in the copied sources.
+diff --git a/windows-helper/vcam/build.cmd b/windows-helper/vcam/build.cmd
+index b1a258a..58e6f5f 100644
+--- a/windows-helper/vcam/build.cmd
++++ b/windows-helper/vcam/build.cmd
+@@ -16,9 +16,12 @@ set BIN=%~dp0..\bin
+ set OBJ=%~dp0..\bin\vcam-obj
+ if not exist "%BIN%" mkdir "%BIN%"
+ set CFLAGS=/nologo /O2 /EHsc /MT /W3 /std:c++17 /DUNICODE /D_UNICODE
+-set LIBS=mfplat.lib mf.lib mfuuid.lib mfreadwrite.lib mfsensorgroup.lib ole32.lib advapi32.lib strmiids.lib
++set LIBS=mfplat.lib mf.lib mfuuid.lib mfreadwrite.lib ole32.lib advapi32.lib strmiids.lib
+ 
+ call :arch x64 x64 || exit /b 1
++rem Windows 10's camera (dshow.cpp): a DirectShow filter for 64-bit and 32-bit apps, when the base classes are there.
++call :dshow x64 x64 || exit /b 1
++call :dshow x86 x86 || exit /b 1
+ rem The ARM64 cross tools are optional.
+ if exist "%VS%\VC\Tools\MSVC" for /d %%d in ("%VS%\VC\Tools\MSVC\*") do if exist "%%d\bin\Hostx64\arm64\cl.exe" set ARM=1
+ if defined ARM (call :arch x64_arm64 arm64 || exit /b 1) else echo note: no ARM64 C++ tools: no twindesk-vcam-arm64.dll
+@@ -41,6 +44,20 @@ if "%2"=="x64" (
+ echo built twindesk-vcam-%2.dll
+ exit /b 0
+ 
++:dshow
++setlocal
++if not exist "%SRC%baseclasses\streams.h" ( echo note: no baseclasses\streams.h: no DirectShow camera for Windows 10 ^(see windows-helper\vcam\baseclasses\README.txt^) & exit /b 0 )
++if not exist "%SRC%baseclasses\strmbase-%2.lib" ( echo note: no baseclasses\strmbase-%2.lib: no twindesk-dshow-%2.dll & exit /b 0 )
++if not exist "%OBJ%\ds-%2" mkdir "%OBJ%\ds-%2"
++call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" %1 >nul || exit /b 1
++cl %CFLAGS% /LD /I"%SRC%baseclasses" /Fo"%OBJ%\ds-%2\\" "%SRC%dshow.cpp" /link /DEF:"%SRC%dshow.def" /OUT:"%BIN%\twindesk-dshow-%2.new.dll" /IMPLIB:"%OBJ%\ds-%2\dshow.lib" "%SRC%baseclasses\strmbase-%2.lib" %LIBS% winmm.lib oleaut32.lib user32.lib gdi32.lib || exit /b 1
++del /q "%BIN%\twindesk-dshow-%2.old*.dll" 2>nul
++if exist "%BIN%\twindesk-dshow-%2.dll" ren "%BIN%\twindesk-dshow-%2.dll" twindesk-dshow-%2.old-%RANDOM%.dll
++ren "%BIN%\twindesk-dshow-%2.new.dll" twindesk-dshow-%2.dll
++del /q "%BIN%\twindesk-dshow-%2.new.*" 2>nul
++echo built twindesk-dshow-%2.dll
++exit /b 0
++
+ :none
+ echo note: no Visual Studio C++ tools: the virtual camera isn't built (install the Build Tools with "Desktop development with C++")
+ exit /b 0
+diff --git b/windows-helper/vcam/dshow.cpp b/windows-helper/vcam/dshow.cpp
+new file mode 100644
+index 0000000..f99c2c3
+--- /dev/null
++++ b/windows-helper/vcam/dshow.cpp
+@@ -0,0 +1,407 @@
++// TwinDesk — Copyright (C) 2026 inukaasith. GPL-3.0, see LICENSE.
++// twindesk-dshow-<arch>.dll: the virtual camera on Windows 10 (which has no MFCreateVirtualCamera).
++// A DirectShow video source filter in the "Video Capture Sources" category, so every desktop app
++// that lists DirectShow cameras (browsers, Zoom, OBS, Discord, Teams classic…) can pick
++// "TwinDesk Camera". It runs inside each app that opens it and reads the same shared memory as
++// the Windows 11 media source (vcam.h): the newest frame twindesk-vcam.exe feed wrote, NV12
++// 1280×720, black while none is fresh. It offers YUY2 (preferred) and RGB24 at 30 fps.
++// Not seen by UWP apps (the Camera app): they only list cameras with a Windows driver.
++// Registered per Windows architecture, elevated (regsvr32, scripts/vcam-dshow-install.ps1).
++//
++// Needs the DirectShow base classes (Windows-classic-samples, MIT: baseclasses\ with streams.h
++// and strmbase-<arch>.lib built /MT, see windows-helper/vcam/baseclasses/README.txt).
++#include <windows.h>
++#include <sddl.h>
++#include <streams.h>
++#include <olectl.h>
++#include <initguid.h>
++#include <stdio.h>
++#include "vcam.h"
++
++// {B7C1D4A2-6E0F-4D83-9A55-2F1E7C3B8D61}: not the Windows 11 source's class
++DEFINE_GUID(CLSID_TwinDeskDShowCam, 0xb7c1d4a2, 0x6e0f, 0x4d83, 0x9a, 0x55, 0x2f, 0x1e, 0x7c, 0x3b, 0x8d, 0x61);
++
++#pragma comment(lib, "strmiids.lib")
++#pragma comment(lib, "winmm.lib")
++#pragma comment(lib, "ole32.lib")
++#pragma comment(lib, "oleaut32.lib")
++#pragma comment(lib, "advapi32.lib")
++#pragma comment(lib, "user32.lib")
++#pragma comment(lib, "gdi32.lib")
++
++static const REFERENCE_TIME FRAME_100NS = 10000000 / VCAM_FPS;
++
++// ---- the frames TwinDesk writes (the same protocol as source.cpp's FrameMap) ----
++
++class FrameMap {
++public:
++  FrameMap() {
++    // In the user's session this filter lives in the app's own process, so a Local\ mapping is
++    // seen by twindesk-vcam.exe feed (it looks for Global\ first, then Local\).
++    SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, FALSE };
++    PSECURITY_DESCRIPTOR sd = nullptr;
++    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)S:(ML;;NW;;;LW)", SDDL_REVISION_1, &sd, nullptr))
++      sa.lpSecurityDescriptor = sd;
++    map_ = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, (DWORD)VCAM_MAP_BYTES, L"Local\\" VCAM_MAP);
++    if (sd) LocalFree(sd);
++    if (map_) view_ = (BYTE*)MapViewOfFile(map_, FILE_MAP_ALL_ACCESS, 0, 0, VCAM_MAP_BYTES);
++    if (view_) {
++      VcamHeader* h = (VcamHeader*)view_;
++      h->magic = VCAM_MAGIC;
++      h->width = VCAM_W;
++      h->height = VCAM_H;
++      h->frameBytes = VCAM_FRAME;
++    }
++  }
++  ~FrameMap() {
++    if (view_) UnmapViewOfFile(view_);
++    if (map_) CloseHandle(map_);
++  }
++  // The newest frame into out (VCAM_FRAME bytes), or black while none is fresh. last: what out had.
++  void Read(BYTE* out, LONG64& last) {
++    VcamHeader* h = view_ ? (VcamHeader*)view_ : nullptr;
++    if (h && GetTickCount64() - (ULONGLONG)h->tick < VCAM_STALE_MS) {
++      LONG64 s = h->seq;
++      if (s == last) return;
++      if (!(s & 1)) {
++        memcpy(out, view_ + sizeof(VcamHeader), VCAM_FRAME);
++        MemoryBarrier();
++        if (h->seq == s) { last = s; return; }
++      }
++      if (last > 0) return;
++    }
++    if (last != -1) {
++      memset(out, 16, VCAM_W * VCAM_H);
++      memset(out + VCAM_W * VCAM_H, 128, VCAM_W * VCAM_H / 2);
++      last = -1;
++    }
++  }
++private:
++  HANDLE map_ = nullptr;
++  BYTE* view_ = nullptr;
++};
++
++// ---- NV12 → what the app asked for ----
++
++static void ToYuy2(const BYTE* nv, BYTE* out) {
++  const BYTE* uvPlane = nv + VCAM_W * VCAM_H;
++  for (int y = 0; y < VCAM_H; y++) {
++    const BYTE* Y = nv + y * VCAM_W;
++    const BYTE* UV = uvPlane + (y / 2) * VCAM_W;
++    BYTE* d = out + y * VCAM_W * 2;
++    for (int x = 0; x < VCAM_W; x += 2) {
++      d[0] = Y[x]; d[1] = UV[x]; d[2] = Y[x + 1]; d[3] = UV[x + 1];
++      d += 4;
++    }
++  }
++}
++
++static inline BYTE Clamp(int v) { return (BYTE)(v < 0 ? 0 : v > 255 ? 255 : v); }
++
++// BT.601, limited range; RGB24 is bottom-up (biHeight > 0), so the first row written is the last.
++static void ToRgb24(const BYTE* nv, BYTE* out) {
++  const BYTE* uvPlane = nv + VCAM_W * VCAM_H;
++  for (int y = 0; y < VCAM_H; y++) {
++    const BYTE* Y = nv + y * VCAM_W;
++    const BYTE* UV = uvPlane + (y / 2) * VCAM_W;
++    BYTE* d = out + (VCAM_H - 1 - y) * VCAM_W * 3;
++    for (int x = 0; x < VCAM_W; x++) {
++      int c = Y[x] - 16, u = UV[x & ~1] - 128, v = UV[(x & ~1) + 1] - 128;
++      d[0] = Clamp((298 * c + 516 * u + 128) >> 8);
++      d[1] = Clamp((298 * c - 100 * u - 208 * v + 128) >> 8);
++      d[2] = Clamp((298 * c + 409 * v + 128) >> 8);
++      d += 3;
++    }
++  }
++}
++
++// ---- the formats ----
++
++static void MakeType(CMediaType* mt, bool yuy2) {
++  VIDEOINFOHEADER* v = (VIDEOINFOHEADER*)mt->AllocFormatBuffer(sizeof(VIDEOINFOHEADER));
++  ZeroMemory(v, sizeof(*v));
++  v->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
++  v->bmiHeader.biWidth = VCAM_W;
++  v->bmiHeader.biHeight = VCAM_H;
++  v->bmiHeader.biPlanes = 1;
++  v->bmiHeader.biBitCount = yuy2 ? 16 : 24;
++  v->bmiHeader.biCompression = yuy2 ? MAKEFOURCC('Y', 'U', 'Y', '2') : BI_RGB;
++  v->bmiHeader.biSizeImage = VCAM_W * VCAM_H * (yuy2 ? 2 : 3);
++  v->AvgTimePerFrame = FRAME_100NS;
++  v->dwBitRate = (DWORD)(v->bmiHeader.biSizeImage * 8 * VCAM_FPS);
++  SetRectEmpty(&v->rcSource);
++  SetRectEmpty(&v->rcTarget);
++  mt->SetType(&MEDIATYPE_Video);
++  mt->SetFormatType(&FORMAT_VideoInfo);
++  mt->SetTemporalCompression(FALSE);
++  mt->SetSubtype(yuy2 ? &MEDIASUBTYPE_YUY2 : &MEDIASUBTYPE_RGB24);
++  mt->SetSampleSize(v->bmiHeader.biSizeImage);
++}
++
++class CVCam;
++
++class CVCamStream : public CSourceStream, public IAMStreamConfig, public IKsPropertySet {
++public:
++  CVCamStream(HRESULT* phr, CVCam* parent, LPCWSTR name);
++  ~CVCamStream() {}
++
++  STDMETHODIMP QueryInterface(REFIID riid, void** ppv) {
++    if (riid == _uuidof(IAMStreamConfig)) return GetInterface((IAMStreamConfig*)this, ppv);
++    if (riid == _uuidof(IKsPropertySet)) return GetInterface((IKsPropertySet*)this, ppv);
++    return CSourceStream::NonDelegatingQueryInterface(riid, ppv);
++  }
++  STDMETHODIMP_(ULONG) AddRef() { return GetOwner()->AddRef(); }
++  STDMETHODIMP_(ULONG) Release() { return GetOwner()->Release(); }
++
++  STDMETHODIMP Notify(IBaseFilter*, Quality) { return E_NOTIMPL; }
++
++  HRESULT FillBuffer(IMediaSample* pms);
++  HRESULT DecideBufferSize(IMemAllocator* alloc, ALLOCATOR_PROPERTIES* props);
++  HRESULT CheckMediaType(const CMediaType* mt);
++  HRESULT GetMediaType(int position, CMediaType* mt);
++  HRESULT SetMediaType(const CMediaType* mt);
++  HRESULT OnThreadCreate();
++  HRESULT OnThreadDestroy();
++
++  // IAMStreamConfig
++  STDMETHODIMP SetFormat(AM_MEDIA_TYPE* pmt);
++  STDMETHODIMP GetFormat(AM_MEDIA_TYPE** ppmt);
++  STDMETHODIMP GetNumberOfCapabilities(int* count, int* size);
++  STDMETHODIMP GetStreamCaps(int index, AM_MEDIA_TYPE** ppmt, BYTE* caps);
++
++  // IKsPropertySet: the pin is a capture pin (apps ask before they list the camera).
++  STDMETHODIMP Set(REFGUID, DWORD, LPVOID, DWORD, LPVOID, DWORD) { return E_NOTIMPL; }
++  STDMETHODIMP Get(REFGUID set, DWORD id, LPVOID, DWORD, LPVOID data, DWORD size, DWORD* returned);
++  STDMETHODIMP QuerySupported(REFGUID set, DWORD id, DWORD* support);
++
++private:
++  CVCam* parent_;
++  FrameMap map_;
++  BYTE nv12_[VCAM_FRAME];
++  LONG64 last_ = 0;
++  bool yuy2_ = true; // what's offered first, then what's connected
++  REFERENCE_TIME now_ = 0;
++  LARGE_INTEGER freq_ = {}, t0_ = {};
++  LONGLONG count_ = 0;
++};
++
++class CVCam : public CSource {
++public:
++  static CUnknown* WINAPI CreateInstance(LPUNKNOWN unk, HRESULT* phr) {
++    CVCam* f = new CVCam(unk, phr);
++    if (!f && phr) *phr = E_OUTOFMEMORY;
++    return f;
++  }
++  STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void** ppv) {
++    // The pin has IAMStreamConfig and IKsPropertySet: apps ask the filter for them.
++    if (riid == _uuidof(IAMStreamConfig) || riid == _uuidof(IKsPropertySet)) return m_paStreams[0]->QueryInterface(riid, ppv);
++    return CSource::NonDelegatingQueryInterface(riid, ppv);
++  }
++  IFilterGraph* Graph() { return m_pGraph; }
++private:
++  CVCam(LPUNKNOWN unk, HRESULT* phr) : CSource(NAME("TwinDesk Camera"), unk, CLSID_TwinDeskDShowCam) {
++    // The pin adds itself to m_paStreams (CSourceStream's constructor), and the filter deletes it.
++    new CVCamStream(phr, this, VCAM_NAME);
++  }
++};
++
++CVCamStream::CVCamStream(HRESULT* phr, CVCam* parent, LPCWSTR name)
++    : CSourceStream(NAME("TwinDesk Camera pin"), phr, parent, name), parent_(parent) {
++  QueryPerformanceFrequency(&freq_);
++  memset(nv12_, 16, VCAM_W * VCAM_H);
++  memset(nv12_ + VCAM_W * VCAM_H, 128, VCAM_W * VCAM_H / 2);
++}
++
++HRESULT CVCamStream::OnThreadCreate() {
++  timeBeginPeriod(1);
++  now_ = 0;
++  count_ = 0;
++  last_ = 0;
++  QueryPerformanceCounter(&t0_);
++  return S_OK;
++}
++
++HRESULT CVCamStream::OnThreadDestroy() {
++  timeEndPeriod(1);
++  return S_OK;
++}
++
++HRESULT CVCamStream::FillBuffer(IMediaSample* pms) {
++  BYTE* out = nullptr;
++  HRESULT hr = pms->GetPointer(&out);
++  if (FAILED(hr) || !out) return E_FAIL;
++  const long need = VCAM_W * VCAM_H * (yuy2_ ? 2 : 3);
++  if (pms->GetSize() < need) return E_FAIL;
++
++  // 30 frames a second: sleep until this frame's turn.
++  count_++;
++  LARGE_INTEGER now;
++  QueryPerformanceCounter(&now);
++  LONGLONG due = t0_.QuadPart + count_ * freq_.QuadPart / VCAM_FPS;
++  if (now.QuadPart < due) Sleep((DWORD)((due - now.QuadPart) * 1000 / freq_.QuadPart));
++
++  map_.Read(nv12_, last_);
++  if (yuy2_) ToYuy2(nv12_, out);
++  else ToRgb24(nv12_, out);
++  pms->SetActualDataLength(need);
++
++  REFERENCE_TIME start = now_, stop = now_ + FRAME_100NS;
++  pms->SetTime(&start, &stop);
++  pms->SetSyncPoint(TRUE);
++  now_ = stop;
++  return S_OK;
++}
++
++HRESULT CVCamStream::DecideBufferSize(IMemAllocator* alloc, ALLOCATOR_PROPERTIES* props) {
++  CAutoLock lock(m_pFilter->pStateLock());
++  if (!alloc || !props) return E_POINTER;
++  VIDEOINFOHEADER* v = (VIDEOINFOHEADER*)m_mt.Format();
++  if (!v) return E_UNEXPECTED;
++  props->cBuffers = 1;
++  props->cbBuffer = v->bmiHeader.biSizeImage;
++  ALLOCATOR_PROPERTIES actual;
++  HRESULT hr = alloc->SetProperties(props, &actual);
++  if (FAILED(hr)) return hr;
++  if (actual.cbBuffer < props->cbBuffer) return E_FAIL;
++  return S_OK;
++}
++
++HRESULT CVCamStream::CheckMediaType(const CMediaType* mt) {
++  if (!mt || *mt->Type() != MEDIATYPE_Video || *mt->FormatType() != FORMAT_VideoInfo || mt->FormatLength() < sizeof(VIDEOINFOHEADER)) return E_INVALIDARG;
++  const VIDEOINFOHEADER* v = (const VIDEOINFOHEADER*)mt->Format();
++  if (v->bmiHeader.biWidth != VCAM_W || abs(v->bmiHeader.biHeight) != VCAM_H) return E_INVALIDARG;
++  if (*mt->Subtype() == MEDIASUBTYPE_YUY2 && v->bmiHeader.biBitCount == 16) return S_OK;
++  if (*mt->Subtype() == MEDIASUBTYPE_RGB24 && v->bmiHeader.biBitCount == 24 && v->bmiHeader.biHeight > 0) return S_OK;
++  return E_INVALIDARG;
++}
++
++HRESULT CVCamStream::GetMediaType(int position, CMediaType* mt) {
++  if (position < 0) return E_INVALIDARG;
++  if (position > 1) return VFW_S_NO_MORE_ITEMS;
++  MakeType(mt, position == 0 ? yuy2_ : !yuy2_);
++  return S_OK;
++}
++
++HRESULT CVCamStream::SetMediaType(const CMediaType* mt) {
++  HRESULT hr = CSourceStream::SetMediaType(mt);
++  if (SUCCEEDED(hr)) yuy2_ = *mt->Subtype() == MEDIASUBTYPE_YUY2;
++  return hr;
++}
++
++STDMETHODIMP CVCamStream::SetFormat(AM_MEDIA_TYPE* pmt) {
++  if (!pmt) return S_OK; // back to the default
++  CMediaType mt(*pmt);
++  if (CheckMediaType(&mt) != S_OK) return VFW_E_INVALIDMEDIATYPE;
++  if (m_pFilter->IsActive()) return VFW_E_NOT_STOPPED;
++  bool wasYuy2 = yuy2_;
++  yuy2_ = *mt.Subtype() == MEDIASUBTYPE_YUY2;
++  IPin* peer = nullptr;
++  if (SUCCEEDED(ConnectedTo(&peer)) && peer) {
++    HRESULT hr = peer->QueryAccept(&mt);
++    if (hr == S_OK && parent_->Graph()) hr = parent_->Graph()->Reconnect(this);
++    peer->Release();
++    if (FAILED(hr)) { yuy2_ = wasYuy2; return hr; }
++  }
++  return S_OK;
++}
++
++STDMETHODIMP CVCamStream::GetFormat(AM_MEDIA_TYPE** ppmt) {
++  if (!ppmt) return E_POINTER;
++  CMediaType mt;
++  MakeType(&mt, yuy2_);
++  *ppmt = CreateMediaType(&mt);
++  return *ppmt ? S_OK : E_OUTOFMEMORY;
++}
++
++STDMETHODIMP CVCamStream::GetNumberOfCapabilities(int* count, int* size) {
++  if (!count || !size) return E_POINTER;
++  *count = 2;
++  *size = sizeof(VIDEO_STREAM_CONFIG_CAPS);
++  return S_OK;
++}
++
++STDMETHODIMP CVCamStream::GetStreamCaps(int index, AM_MEDIA_TYPE** ppmt, BYTE* caps) {
++  if (!ppmt || !caps) return E_POINTER;
++  if (index < 0 || index > 1) return S_FALSE;
++  CMediaType mt;
++  MakeType(&mt, index == 0);
++  *ppmt = CreateMediaType(&mt);
++  if (!*ppmt) return E_OUTOFMEMORY;
++  VIDEO_STREAM_CONFIG_CAPS* c = (VIDEO_STREAM_CONFIG_CAPS*)caps;
++  ZeroMemory(c, sizeof(*c));
++  c->guid = FORMAT_VideoInfo;
++  c->InputSize.cx = c->MinCroppingSize.cx = c->MaxCroppingSize.cx = c->MinOutputSize.cx = c->MaxOutputSize.cx = VCAM_W;
++  c->InputSize.cy = c->MinCroppingSize.cy = c->MaxCroppingSize.cy = c->MinOutputSize.cy = c->MaxOutputSize.cy = VCAM_H;
++  c->CropGranularityX = c->CropGranularityY = 1;
++  c->MinFrameInterval = c->MaxFrameInterval = FRAME_100NS;
++  const VIDEOINFOHEADER* v = (const VIDEOINFOHEADER*)mt.Format();
++  c->MinBitsPerSecond = c->MaxBitsPerSecond = v->dwBitRate;
++  return S_OK;
++}
++
++STDMETHODIMP CVCamStream::Get(REFGUID set, DWORD id, LPVOID, DWORD, LPVOID data, DWORD size, DWORD* returned) {
++  if (set != AMPROPSETID_Pin) return E_PROP_SET_UNSUPPORTED;
++  if (id != AMPROPERTY_PIN_CATEGORY) return E_PROP_ID_UNSUPPORTED;
++  if (!data && !returned) return E_POINTER;
++  if (returned) *returned = sizeof(GUID);
++  if (!data) return S_OK;
++  if (size < sizeof(GUID)) return E_UNEXPECTED;
++  *(GUID*)data = PIN_CATEGORY_CAPTURE;
++  return S_OK;
++}
++
++STDMETHODIMP CVCamStream::QuerySupported(REFGUID set, DWORD id, DWORD* support) {
++  if (set != AMPROPSETID_Pin) return E_PROP_SET_UNSUPPORTED;
++  if (id != AMPROPERTY_PIN_CATEGORY) return E_PROP_ID_UNSUPPORTED;
++  if (support) *support = KSPROPERTY_SUPPORT_GET;
++  return S_OK;
++}
++
++// ---- registration: the class, and the filter in "Video Capture Sources" ----
++
++static const AMOVIESETUP_MEDIATYPE sudMediaTypes = { &MEDIATYPE_Video, &MEDIASUBTYPE_NULL };
++static const AMOVIESETUP_PIN sudPin = { const_cast<LPWSTR>(L"Output"), FALSE, TRUE, FALSE, FALSE, &CLSID_NULL, nullptr, 1, &sudMediaTypes };
++static const AMOVIESETUP_FILTER sudFilter = { &CLSID_TwinDeskDShowCam, VCAM_NAME, MERIT_DO_NOT_USE, 1, &sudPin };
++
++CFactoryTemplate g_Templates[1] = {
++  { VCAM_NAME, &CLSID_TwinDeskDShowCam, CVCam::CreateInstance, nullptr, &sudFilter }
++};
++int g_cTemplates = 1;
++
++extern "C" BOOL WINAPI DllEntryPoint(HINSTANCE, ULONG, LPVOID);
++BOOL APIENTRY DllMain(HANDLE module, DWORD reason, LPVOID reserved) {
++  return DllEntryPoint((HINSTANCE)module, reason, reserved);
++}
++
++STDAPI DllRegisterServer() {
++  HRESULT hr = AMovieDllRegisterServer2(TRUE);
++  if (FAILED(hr)) return hr;
++  CoInitialize(nullptr);
++  IFilterMapper2* fm = nullptr;
++  hr = CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER, IID_IFilterMapper2, (void**)&fm);
++  if (SUCCEEDED(hr)) {
++    REGFILTER2 rf = {};
++    rf.dwVersion = 1;
++    rf.dwMerit = MERIT_DO_NOT_USE;
++    rf.cPins = 1;
++    rf.rgPins = &sudPin;
++    IMoniker* mon = nullptr;
++    hr = fm->RegisterFilter(CLSID_TwinDeskDShowCam, VCAM_NAME, &mon, &CLSID_VideoInputDeviceCategory, VCAM_NAME, &rf);
++    if (mon) mon->Release();
++    fm->Release();
++  }
++  CoUninitialize();
++  return hr;
++}
++
++STDAPI DllUnregisterServer() {
++  CoInitialize(nullptr);
++  IFilterMapper2* fm = nullptr;
++  HRESULT hr = CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER, IID_IFilterMapper2, (void**)&fm);
++  if (SUCCEEDED(hr)) {
++    fm->UnregisterFilter(&CLSID_VideoInputDeviceCategory, nullptr, CLSID_TwinDeskDShowCam);
++    fm->Release();
++  }
++  CoUninitialize();
++  return AMovieDllRegisterServer2(FALSE);
++}
+diff --git b/windows-helper/vcam/dshow.def b/windows-helper/vcam/dshow.def
+new file mode 100644
+index 0000000..d05cb99
+--- /dev/null
++++ b/windows-helper/vcam/dshow.def
+@@ -0,0 +1,6 @@
++LIBRARY
++EXPORTS
++  DllCanUnloadNow PRIVATE
++  DllGetClassObject PRIVATE
++  DllRegisterServer PRIVATE
++  DllUnregisterServer PRIVATE
+diff --git a/windows-helper/vcam/vcam.cpp b/windows-helper/vcam/vcam.cpp
+index a5ae6d2..be01db5 100644
+--- a/windows-helper/vcam/vcam.cpp
++++ b/windows-helper/vcam/vcam.cpp
+@@ -51,10 +51,18 @@ static bool FindCamera(ComPtr<IMFActivate>* out = nullptr) {
+   return found;
+ }
+ 
++// MFCreateVirtualCamera is looked up at run time, not linked: Windows 10 has no such function, and
++// a program importing it wouldn't even start there (feed, which Windows 10 uses too, would be lost).
++typedef HRESULT(__stdcall* CreateVcamFn)(MFVirtualCameraType, MFVirtualCameraLifetime, MFVirtualCameraAccess,
++  LPCWSTR, LPCWSTR, const GUID*, ULONG, IMFVirtualCamera**);
++
+ static HRESULT Camera(ComPtr<IMFVirtualCamera>& vc) {
++  HMODULE m = LoadLibraryW(L"mfsensorgroup.dll");
++  CreateVcamFn create = m ? (CreateVcamFn)GetProcAddress(m, "MFCreateVirtualCamera") : nullptr;
++  if (!create) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND); // Windows 10
+   wchar_t clsid[64];
+   StringFromGUID2(CLSID_TwinDeskVcam, clsid, 64);
+-  return MFCreateVirtualCamera(MFVirtualCameraType_SoftwareCameraSource, MFVirtualCameraLifetime_System,
++  return create(MFVirtualCameraType_SoftwareCameraSource, MFVirtualCameraLifetime_System,
+     MFVirtualCameraAccess_CurrentUser, VCAM_NAME, clsid, nullptr, 0, &vc);
+ }
+ 
