@@ -51,7 +51,7 @@ index 0000000..a86eb1d
 +$ErrorActionPreference = 'Stop'
 +function Register($regsvr, $from, $name, $unregister) {
 +  $to = Join-Path $dir $name
-+  if (-not $unregister) { Copy-Item -LiteralPath $from -Destination $to -Force }
++  if (-not $unregister -and -not (Test-Path -LiteralPath $to)) { Copy-Item -LiteralPath $from -Destination $to -Force }
 +  $a = if ($unregister) { @('/u', '/s', ('"' + $to + '"')) } else { @('/s', ('"' + $to + '"')) }
 +  $p = Start-Process -FilePath $regsvr -ArgumentList $a -Wait -PassThru -WindowStyle Hidden
 +  if ($p.ExitCode -ne 0) { throw ('regsvr32 failed (' + $p.ExitCode + ')') }
@@ -133,7 +133,7 @@ index c4db9c1..bc43a5f 100644
 +async function dshowRegistered() {
 +  const [cls, cat] = await Promise.all([
 +    run(REG, ['query', `HKLM\\Software\\Classes\\CLSID\\${DS_CLSID}\\InprocServer32`, '/ve']),
-+    run(REG, ['query', `HKLM\\Software\\Classes\\CLSID\\${VIDEO_INPUT_CATEGORY}\\Instance\\${DS_CLSID}`]),
++    run(REG, ['query', `HKLM\\Software\\Classes\\CLSID\\${VIDEO_INPUT_CATEGORY}\\Instance\\TwinDesk Camera`]),
 +  ]);
 +  const m = /REG_SZ\s+(.+)/.exec(cls.out);
 +  const want = path.join(DIR, dshowName(DS64, 'x64'));
