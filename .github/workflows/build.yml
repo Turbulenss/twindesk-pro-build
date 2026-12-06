@@ -35,26 +35,30 @@ jobs:
 
       - name: DirectShow base classes (x64 and x86)
         shell: pwsh
-        continue-on-error: true
         run: |
-          $ErrorActionPreference = 'Stop'
           git clone --depth 1 --filter=blob:none --sparse https://github.com/microsoft/Windows-classic-samples.git wcs
           git -C wcs sparse-checkout set Samples/Win7Samples/multimedia/directshow/baseclasses
           $bc = (Resolve-Path 'wcs/Samples/Win7Samples/multimedia/directshow/baseclasses').Path
           $dest = (Resolve-Path 'TwinDesk/windows-helper/vcam/baseclasses').Path
           Copy-Item "$bc\*.h" $dest -Force
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
-          $proj = (Get-ChildItem $bc -Filter '*.vcxproj' | Select-Object -First 1).FullName
-          foreach ($pf in @(@('x64','x64'), @('Win32','x86'))) {
-            try {
-              Get-ChildItem $bc -Recurse -Filter 'strmbase.lib' -ErrorAction SilentlyContinue | Remove-Item -Force
-              & $msbuild $proj /m /nologo /v:m /p:Configuration=Release /p:Platform=$($pf[0]) /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0 /p:RuntimeLibrary=MultiThreaded
-              if ($LASTEXITCODE -ne 0) { throw "msbuild exit $LASTEXITCODE" }
-              $lib = Get-ChildItem $bc -Recurse -Filter 'strmbase.lib' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-              Copy-Item $lib.FullName "$dest\strmbase-$($pf[1]).lib" -Force
-              Write-Host "strmbase-$($pf[1]).lib ready"
-            } catch { Write-Warning "baseclasses $($pf[1]) failed: $_" }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvarsall.bat'
+          $srcs = (Get-ChildItem $bc -Filter *.cpp | Where-Object { $_.Name -ne 'dllmain.cpp' } | ForEach-Object { '"' + $_.FullName + '"' }) -join ' '
+          foreach ($a in 'x64','x86') {
+            $obj = Join-Path $env:RUNNER_TEMP "bc-$a"
+            Remove-Item $obj -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force $obj | Out-Null
+            $lib = Join-Path $dest "strmbase-$a.lib"
+            $bat = Join-Path $env:RUNNER_TEMP "bc-$a.bat"
+            @(
+              '@echo off',
+              "call `"$vcvars`" $a >nul || exit /b 1",
+              "cl /nologo /c /O2 /MT /W3 /EHsc /permissive /DNDEBUG /D_LIB /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /wd4996 /I`"$bc`" /Fo`"$obj\\`" $srcs || exit /b 1",
+              "lib /nologo /OUT:`"$lib`" `"$obj\*.obj`" || exit /b 1"
+            ) | Set-Content $bat -Encoding ascii
+            cmd /c $bat
+            if ($LASTEXITCODE -ne 0) { throw "baseclasses $a failed ($LASTEXITCODE)" }
+            Write-Host "strmbase-$a.lib ready"
           }
 
       - name: Install
