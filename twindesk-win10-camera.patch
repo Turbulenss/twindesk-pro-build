@@ -10,7 +10,7 @@ index 4fa0351..6d73016 100644
 -  for (const f of ['twindesk-vcam.exe', 'twindesk-vcam-x64.dll', 'twindesk-vcam-arm64.dll']) {
 +  // that adds and feeds it (built when Visual Studio's C++ tools are there), and Windows 10's DirectShow
 +  // camera for 64-bit and 32-bit apps (when the DirectShow base classes are there too).
-+  for (const f of ['twindesk-vcam.exe', 'twindesk-vcam-x64.dll', 'twindesk-vcam-arm64.dll', 'twindesk-dshow-x64.dll', 'twindesk-dshow-x86.dll'] // dshow: Windows 10's camera) {
++  for (const f of ['twindesk-vcam.exe', 'twindesk-vcam-x64.dll', 'twindesk-vcam-arm64.dll', 'twindesk-dshow-x64.dll', 'twindesk-dshow-x86.dll']) {
      const from = path.join(ROOT, 'windows-helper', 'bin', f);
      if (fs.existsSync(from)) copy(from, path.join(STAGE, 'windows-helper', 'bin', f));
      else console.log('note: no windows-helper/bin/' + f + ' — no virtual camera there (build the helper with Visual Studio’s C++ tools)');
